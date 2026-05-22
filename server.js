@@ -3,7 +3,6 @@ const http = require("http");
 
 const PORT = process.env.PORT || 3001;
 
-// HTTP sunucusu — Render/Railway için gerekli
 const server = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   if (req.url === "/health") {
@@ -11,104 +10,137 @@ const server = http.createServer((req, res) => {
     res.end("OK");
   } else {
     res.writeHead(200);
-    res.end("Pump.fun Proxy çalışıyor.");
+    res.end("Pump.fun Proxy calisiyor.");
   }
 });
 
-// Siteye bağlanan kullanıcılar için WebSocket sunucusu
 const wss = new WebSocket.Server({ server });
 
-// Pump.fun'a bağlantı
 let pumpSocket = null;
 let clients = new Set();
 let reconnectTimer = null;
+let reconnectDelay = 5000;
+
+// Denenecek endpoint listesi — biri çalışmazsa diğerine geçer
+const ENDPOINTS = [
+  {
+    url: "wss://client-api-2.pump.fun/",
+    headers: {
+      "Origin": "https://pump.fun",
+      "Host": "client-api-2.pump.fun",
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      "Accept-Language": "en-US,en;q=0.9",
+    }
+  },
+  {
+    url: "wss://frontend-api-v3.pump.fun/",
+    headers: {
+      "Origin": "https://pump.fun",
+      "Host": "frontend-api-v3.pump.fun",
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    }
+  },
+  {
+    url: "wss://frontend-api-v2.pump.fun/",
+    headers: {
+      "Origin": "https://pump.fun",
+      "Host": "frontend-api-v2.pump.fun",
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    }
+  }
+];
+
+let endpointIndex = 0;
 
 function connectToPump() {
-  console.log("[Proxy] Pump.fun'a bağlanılıyor...");
+  const endpoint = ENDPOINTS[endpointIndex % ENDPOINTS.length];
+  console.log(`[Proxy] Deneniyor: ${endpoint.url}`);
 
-  pumpSocket = new WebSocket("wss://frontend-api.pump.fun", {
-    headers: {
-      Origin: "https://pump.fun",
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    },
-  });
+  try {
+    pumpSocket = new WebSocket(endpoint.url, {
+      headers: endpoint.headers,
+      handshakeTimeout: 10000,
+    });
+  } catch(e) {
+    console.error("[Proxy] Baglanti olusturulamadi:", e.message);
+    scheduleReconnect();
+    return;
+  }
 
   pumpSocket.on("open", () => {
-    console.log("[Proxy] Pump.fun bağlantısı kuruldu.");
+    console.log(`[Proxy] BAGLANDI: ${endpoint.url}`);
+    reconnectDelay = 5000; // sıfırla
 
-    // Yeni token, trade ve migration event'lerini dinle
-    const subscriptions = [
-      { method: "subscribeNewToken" },
-      { method: "subscribeTokenTrade" },
-    ];
-    subscriptions.forEach((sub) => {
-      pumpSocket.send(JSON.stringify(sub));
-    });
+    // Subscribe mesajları gönder
+    setTimeout(() => {
+      try {
+        pumpSocket.send(JSON.stringify({ method: "subscribeNewToken" }));
+        pumpSocket.send(JSON.stringify({ method: "subscribeTokenTrade" }));
+        console.log("[Proxy] Subscribe gonderildi.");
+      } catch(e) {
+        console.error("[Proxy] Subscribe hatasi:", e.message);
+      }
+    }, 1000);
 
-    // Bağlı tüm clientlara bildir
-    broadcast({ type: "status", connected: true });
+    broadcast({ type: "status", connected: true, endpoint: endpoint.url });
   });
 
   pumpSocket.on("message", (data) => {
     try {
       const msg = JSON.parse(data.toString());
       broadcast(msg);
-    } catch (e) {
-      // parse edilemeyen mesajı geç
-    }
+    } catch (e) {}
   });
 
-  pumpSocket.on("close", () => {
-    console.log("[Proxy] Pump.fun bağlantısı kapandı. 5sn sonra tekrar denenecek...");
+  pumpSocket.on("close", (code, reason) => {
+    console.log(`[Proxy] Baglanti kapandi. Kod: ${code}, Sebep: ${reason}`);
     broadcast({ type: "status", connected: false });
+    endpointIndex++; // bir sonraki endpoint'i dene
     scheduleReconnect();
   });
 
   pumpSocket.on("error", (err) => {
-    console.error("[Proxy] Pump.fun hatası:", err.message);
-    pumpSocket.terminate();
+    console.error(`[Proxy] Hata (${endpoint.url}):`, err.message);
+    try { pumpSocket.terminate(); } catch(e) {}
   });
 }
 
 function scheduleReconnect() {
   if (reconnectTimer) return;
+  console.log(`[Proxy] ${reconnectDelay/1000}sn sonra yeniden denenecek...`);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
+    reconnectDelay = Math.min(reconnectDelay * 1.5, 30000);
     connectToPump();
-  }, 5000);
+  }, reconnectDelay);
 }
 
 function broadcast(data) {
   const msg = JSON.stringify(data);
   clients.forEach((client) => {
     if (client.readyState === WebSocket.OPEN) {
-      client.send(msg);
+      try { client.send(msg); } catch(e) {}
     }
   });
 }
 
-// Frontend'den bağlanan her kullanıcıyı yönet
-wss.on("connection", (ws, req) => {
+wss.on("connection", (ws) => {
   clients.add(ws);
-  console.log(`[Proxy] Yeni client bağlandı. Toplam: ${clients.size}`);
+  console.log(`[Proxy] Client baglandi. Toplam: ${clients.size}`);
 
-  // Pump.fun bağlıysa bildir
   if (pumpSocket && pumpSocket.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: "status", connected: true }));
   }
 
   ws.on("close", () => {
     clients.delete(ws);
-    console.log(`[Proxy] Client ayrıldı. Toplam: ${clients.size}`);
+    console.log(`[Proxy] Client ayrildi. Toplam: ${clients.size}`);
   });
 
-  ws.on("error", () => {
-    clients.delete(ws);
-  });
+  ws.on("error", () => clients.delete(ws));
 });
 
 server.listen(PORT, () => {
-  console.log(`[Proxy] Sunucu ${PORT} portunda çalışıyor.`);
+  console.log(`[Proxy] Sunucu ${PORT} portunda calisiyor.`);
   connectToPump();
 });
